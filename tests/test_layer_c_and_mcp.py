@@ -104,3 +104,59 @@ def test_mcp_tools_end_to_end(tmp_path: Path):
     assert cmds["count"] >= 1
     bridge = json.loads(protel_bridge_status())
     assert "readiness" in bridge
+
+
+def test_mcp_aliases_and_ins_gb18030_mixed_encoding(tmp_path: Path):
+    # 1. Alias support: comment -> value, pin number + side -> auto coordinates
+    net_path = tmp_path / "alias.NET"
+    bom_path = tmp_path / "alias_bom.csv"
+    nl_res = json.loads(
+        protel_create_netlist(
+            output_path=str(net_path),
+            components=[{"designator": "R1", "footprint": "AXIAL0.4", "comment": "10K"}],
+            nets=[{"name": "VCC", "nodes": ["R1-1", "R1-2"]}],
+            bom_csv_path=str(bom_path),
+        )
+    )
+    assert nl_res["bom_rows"][0]["value"] == "10K"
+
+    sch_path = tmp_path / "alias.SCH"
+    sch_res = json.loads(
+        protel_create_sch_ascii(
+            output_path=str(sch_path),
+            components=[
+                {
+                    "designator": "J1",
+                    "comment": "5V_IN",
+                    "footprint": "HDR1X2",
+                    "x": 200,
+                    "y": 400,
+                    "pins": [
+                        {"number": "1", "name": "VCC", "side": "right"},
+                        {"number": "2", "name": "GND", "side": "right"},
+                    ],
+                }
+            ],
+        )
+    )
+    assert sch_res["summary"]["components"] == 1
+    parsed_sch = json.loads(protel_parse_sch_ascii(str(sch_path)))
+    assert parsed_sch["components"][0]["value"] == "5V_IN"
+    assert len(parsed_sch["components"][0]["pins"]) == 2
+
+    # 2. Mixed GBK Chinese + 0xA9 copyright byte in .ins file decodes cleanly
+    from protel_mcp.layer_a.ins_catalog import search_ins_commands
+
+    ins_dir = tmp_path / "System"
+    ins_dir.mkdir()
+    ins_bytes = (
+        b"EditorName 'CAMGerber'\r\n"
+        b"Copyright \xa9 Protel International\r\n"
+        b"EditorCommand 'PCBOutputs_Generate' 'PCBOutputs_Generate' '"
+        + "管理和定制输出文档".encode("gb18030")
+        + b"'\r\n"
+    )
+    (ins_dir / "CAMGerber.ins").write_bytes(ins_bytes)
+    hits = search_ins_commands(ins_dir, query="Gerber")
+    assert len(hits) == 1
+    assert hits[0]["description"] == "管理和定制输出文档"

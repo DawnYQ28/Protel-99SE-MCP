@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 try:
     from mcp.server.mcpserver import MCPServer as _MCPServer
@@ -27,6 +27,7 @@ from .layer_a import (
     SchPowerPort,
     SchSheet,
     SchWire,
+    autoroute_pcb_ascii,
     build_pcb_ascii,
     build_sch_ascii,
     check_pcb_basic_drc,
@@ -64,6 +65,151 @@ mcp = _MCPServer("protel99se-mcp")
 
 def _dump(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Structured Tool Input Schemas (TypedDict for MCP JSON Schema + dict compat)
+# ---------------------------------------------------------------------------
+
+
+class NetlistComponentInput(TypedDict, total=False):
+    designator: str
+    footprint: str
+    value: str
+    comment: str
+    extra_fields: list[str]
+
+
+class NetlistNetInput(TypedDict, total=False):
+    name: str
+    nodes: list[str]
+
+
+class SchPinInput(TypedDict, total=False):
+    designator: str
+    number: str
+    name: str
+    x: int
+    y: int
+    side: str
+    length: int
+    orientation: int
+    electrical: int
+
+
+class SchComponentInput(TypedDict, total=False):
+    designator: str
+    lib_reference: str
+    value: str
+    comment: str
+    footprint: str
+    x: int
+    y: int
+    orientation: int
+    pins: list[SchPinInput]
+
+
+class SchWireInput(TypedDict):
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+
+class SchNetLabelInput(TypedDict, total=False):
+    text: str
+    x: int
+    y: int
+    orientation: int
+
+
+class SchPowerPortInput(TypedDict, total=False):
+    text: str
+    x: int
+    y: int
+    style: int
+    orientation: int
+
+
+class PcbPadInput(TypedDict, total=False):
+    name: str
+    x_mil: float
+    y_mil: float
+    net: str
+    size_x_mil: float
+    size_y_mil: float
+    hole_mil: float
+    layer: str
+    shape: str
+
+
+class PcbComponentInput(TypedDict, total=False):
+    designator: str
+    footprint: str
+    comment: str
+    value: str
+    x_mil: float
+    y_mil: float
+    rotation_deg: float
+    layer: str
+    pads: list[PcbPadInput]
+
+
+class PcbTrackInput(TypedDict, total=False):
+    x1_mil: float
+    y1_mil: float
+    x2_mil: float
+    y2_mil: float
+    width_mil: float
+    layer: str
+    net: str
+
+
+class PcbViaInput(TypedDict, total=False):
+    x_mil: float
+    y_mil: float
+    diameter_mil: float
+    hole_mil: float
+    net: str
+
+
+def _build_sch_pins(raw_pins: list[SchPinInput], comp_x: int, comp_y: int) -> list[SchPin]:
+    side_counts: dict[str, int] = {"right": 0, "top": 0, "left": 0, "bottom": 0}
+    side_to_orient = {"right": 0, "top": 1, "left": 2, "bottom": 3}
+    pins: list[SchPin] = []
+    for idx, p in enumerate(raw_pins):
+        des = str(p.get("designator") or p.get("number") or (idx + 1))
+        name = str(p.get("name", des))
+        if "x" in p and "y" in p:
+            px, py = int(p["x"]), int(p["y"])
+            orient = int(p.get("orientation", 0))
+        else:
+            side = str(p.get("side", "")).strip().lower()
+            if side not in side_to_orient:
+                side = "left" if idx % 2 == 0 else "right"
+            k = side_counts[side]
+            side_counts[side] += 1
+            if side == "right":
+                px, py = comp_x + 20, comp_y - 10 * k
+            elif side == "left":
+                px, py = comp_x - 20, comp_y - 10 * k
+            elif side == "top":
+                px, py = comp_x + 10 * k, comp_y + 20
+            else:
+                px, py = comp_x + 10 * k, comp_y - 20
+            orient = int(p.get("orientation", side_to_orient[side]))
+        pins.append(
+            SchPin(
+                designator=des,
+                name=name,
+                x=px,
+                y=py,
+                length=int(p.get("length", 20)),
+                orientation=orient,
+                electrical=int(p.get("electrical", 4)),
+            )
+        )
+    return pins
 
 
 # ---------------------------------------------------------------------------
@@ -139,17 +285,21 @@ def protel_parse_netlist(netlist_path: str, run_erc: bool = True) -> str:
 @mcp.tool()
 def protel_create_netlist(
     output_path: str,
-    components: list[dict[str, Any]],
-    nets: list[dict[str, Any]],
+    components: list[NetlistComponentInput],
+    nets: list[NetlistNetInput],
     bom_csv_path: str = "",
 ) -> str:
-    """Generate a Protel 99 SE Standard Netlist (.NET), validate it, and optionally export BOM CSV."""
+    """Generate a Protel 99 SE Standard Netlist (.NET), validate it, and optionally export BOM CSV.
+
+    Component keys: designator (required), footprint, value (alias: comment), extra_fields.
+    Net keys: name (required), nodes (list of 'REF-PIN' strings).
+    """
     nl = Netlist(
         components=[
             NetlistComponent(
                 designator=str(c["designator"]),
                 footprint=str(c.get("footprint", "")),
-                value=str(c.get("value", "")),
+                value=str(c.get("value") if c.get("value") is not None else c.get("comment", "")),
                 extra_fields=list(c.get("extra_fields", [])),
             )
             for c in components
@@ -178,34 +328,30 @@ def protel_create_netlist(
 def protel_create_sch_ascii(
     output_path: str,
     title: str = "ProtelMCP Schematic",
-    components: list[dict[str, Any]] | None = None,
-    wires: list[dict[str, int]] | None = None,
-    net_labels: list[dict[str, Any]] | None = None,
-    power_ports: list[dict[str, Any]] | None = None,
+    components: list[SchComponentInput] | None = None,
+    wires: list[SchWireInput] | None = None,
+    net_labels: list[SchNetLabelInput] | None = None,
+    power_ports: list[SchPowerPortInput] | None = None,
 ) -> str:
-    """Generate a Protel 99 SE native ASCII Schematic (.SCH) file."""
+    """Generate a Protel 99 SE native ASCII Schematic (.SCH) file.
+
+    Component keys: designator (required), value (alias: comment), lib_reference, footprint, x, y, orientation, pins.
+    Pin keys: designator (alias: number), name, x & y (or side='left'|'right'|'top'|'bottom'), length, orientation, electrical.
+    """
     sch_comps: list[SchComponent] = []
     for c in components or []:
-        pins = [
-            SchPin(
-                designator=str(p["designator"]),
-                name=str(p.get("name", p["designator"])),
-                x=int(p["x"]),
-                y=int(p["y"]),
-                length=int(p.get("length", 20)),
-                orientation=int(p.get("orientation", 0)),
-                electrical=int(p.get("electrical", 4)),
-            )
-            for p in c.get("pins", [])
-        ]
+        cx = int(c.get("x", 200))
+        cy = int(c.get("y", 200))
+        val = str(c.get("value") if c.get("value") is not None else c.get("comment", ""))
+        pins = _build_sch_pins(list(c.get("pins", [])), cx, cy)
         sch_comps.append(
             SchComponent(
                 designator=str(c["designator"]),
-                lib_reference=str(c.get("lib_reference", c.get("value", "PART"))),
-                value=str(c.get("value", "")),
+                lib_reference=str(c.get("lib_reference") or val or "PART"),
+                value=val,
                 footprint=str(c.get("footprint", "")),
-                x=int(c.get("x", 200)),
-                y=int(c.get("y", 200)),
+                x=cx,
+                y=cy,
                 orientation=int(c.get("orientation", 0)),
                 pins=pins,
             )
@@ -264,9 +410,9 @@ def protel_create_pcb_ascii(
     origin_x_mil: float = 1000.0,
     origin_y_mil: float = 1000.0,
     nets: list[str] | None = None,
-    components: list[dict[str, Any]] | None = None,
-    tracks: list[dict[str, Any]] | None = None,
-    vias: list[dict[str, Any]] | None = None,
+    components: list[PcbComponentInput] | None = None,
+    tracks: list[PcbTrackInput] | None = None,
+    vias: list[PcbViaInput] | None = None,
     run_basic_drc: bool = True,
 ) -> str:
     """Generate a Protel 99 SE PCB 4.0 ASCII (.PCB) file and run basic DRC checks."""
@@ -291,7 +437,7 @@ def protel_create_pcb_ascii(
             PcbComponent(
                 designator=str(c["designator"]),
                 footprint=str(c.get("footprint", "AXIAL0.4")),
-                comment=str(c.get("comment", "")),
+                comment=str(c.get("comment") if c.get("comment") is not None else c.get("value", "")),
                 x_mil=float(c.get("x_mil", origin_x_mil + 300)),
                 y_mil=float(c.get("y_mil", origin_y_mil + 300)),
                 rotation_deg=float(c.get("rotation_deg", 0.0)),
@@ -444,9 +590,13 @@ def protel_place_pcb_from_sch(
     profile: str = "tht_standard",
     board_width_mil: float = 0.0,
     board_height_mil: float = 0.0,
+    proximity_groups: list[dict[str, Any]] | None = None,
+    optimize_hpwl: bool = True,
     preview_svg_path: str = "",
 ) -> str:
-    """Generate a pre-placed ASCII .PCB guided by schematic topology, netlist affinity, and design profile."""
+    """Generate a pre-placed ASCII .PCB guided by schematic topology, netlist affinity,
+    proximity constraints (e.g. decoupling caps / crystals near ICs), and HPWL wirelength optimization.
+    """
     sch_text = Path(sch_path).read_text(encoding="gb18030", errors="replace")
     net_text = Path(netlist_path).read_text(encoding="gb18030", errors="replace") if netlist_path else ""
     dest = Path(output_pcb_path).resolve()
@@ -457,6 +607,8 @@ def protel_place_pcb_from_sch(
         board_width_mil=board_width_mil if board_width_mil > 0 else None,
         board_height_mil=board_height_mil if board_height_mil > 0 else None,
         filename=dest.name,
+        proximity_groups=proximity_groups,
+        optimize_hpwl=optimize_hpwl,
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(res["text"], encoding="ascii", errors="replace", newline="\r\n")
@@ -467,7 +619,56 @@ def protel_place_pcb_from_sch(
         "board_size_mil": res["board_size_mil"],
         "component_count": res["component_count"],
         "overlaps_resolved": res["overlaps_resolved"],
+        "proximity_bindings": res["proximity_bindings"],
+        "hpwl_before_mil": res["hpwl_before_mil"],
+        "hpwl_after_mil": res["hpwl_after_mil"],
+        "hpwl_reduction_pct": res["hpwl_reduction_pct"],
         "placements": res["placements"],
+        "drc": res["drc"],
+    }
+    if preview_svg_path:
+        resp["preview"] = render_pcb_svg(res["text"], preview_svg_path)
+    return _dump(resp)
+
+
+@mcp.tool()
+def protel_autoroute_pcb(
+    pcb_path: str,
+    output_pcb_path: str = "",
+    profile: str = "tht_standard",
+    grid_mil: float = 25.0,
+    signal_width_mil: float = 0.0,
+    power_width_mil: float = 0.0,
+    clear_existing_copper: bool = False,
+    preview_svg_path: str = "",
+) -> str:
+    """Run headless 2-layer A* obstacle-avoiding autorouting (TOP horizontal / BOTTOM vertical + vias) on an ASCII .PCB."""
+    src = Path(pcb_path).resolve()
+    text = src.read_text(encoding="ascii", errors="replace")
+    res = autoroute_pcb_ascii(
+        pcb_text=text,
+        profile_name=profile,
+        grid_mil=grid_mil,
+        signal_width_mil=signal_width_mil if signal_width_mil > 0 else None,
+        power_width_mil=power_width_mil if power_width_mil > 0 else None,
+        clear_existing_copper=clear_existing_copper,
+    )
+    dest = Path(output_pcb_path).resolve() if output_pcb_path else src.with_name(f"{src.stem}_routed{src.suffix}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(res["text"], encoding="ascii", errors="replace", newline="\r\n")
+
+    resp: dict[str, Any] = {
+        "source_path": str(src),
+        "output_path": str(dest),
+        "profile": res["profile"],
+        "grid_mil": res["grid_mil"],
+        "total_connections": res["total_connections"],
+        "routed_connections": res["routed_connections"],
+        "completion_pct": res["completion_pct"],
+        "track_segments": res["track_segments"],
+        "via_count": res["via_count"],
+        "total_track_length_mil": res["total_track_length_mil"],
+        "unrouted": res["unrouted"],
         "drc": res["drc"],
     }
     if preview_svg_path:

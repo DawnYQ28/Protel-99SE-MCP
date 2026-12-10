@@ -490,6 +490,22 @@ def _build_default_pads(
     return pads
 
 
+def _compute_hpwl(
+    positions: dict[str, tuple[float, float]],
+    net_members: list[list[str]],
+) -> float:
+    """Compute total Half-Perimeter Wire Length (HPWL) in mil across signal nets."""
+    total = 0.0
+    for members in net_members:
+        pts = [positions[m] for m in members if m in positions]
+        if len(pts) < 2:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        total += (max(xs) - min(xs)) + (max(ys) - min(ys))
+    return total
+
+
 def place_pcb_from_schematic(
     sch_text: str,
     netlist_text: str = "",
@@ -497,8 +513,12 @@ def place_pcb_from_schematic(
     board_width_mil: float | None = None,
     board_height_mil: float | None = None,
     filename: str = "preplaced.PCB",
+    proximity_groups: list[dict[str, Any]] | None = None,
+    optimize_hpwl: bool = True,
 ) -> dict[str, Any]:
-    """Generate a pre-placed Protel 99 SE ASCII .PCB guided by schematic topology and netlist affinity."""
+    """Generate a pre-placed Protel 99 SE ASCII .PCB guided by schematic topology,
+    netlist affinity, proximity constraints (decoupling caps / crystals near ICs), and HPWL optimization.
+    """
     profile = load_profile(profile_name)
     pcb_cfg = profile.get("pcb", {})
     default_fps = profile.get("default_footprints", {})
@@ -517,9 +537,10 @@ def place_pcb_from_schematic(
     if not sch_comps:
         raise ValueError("Schematic contains no components to place")
 
-    # Build netlist affinity graph & pin-to-net lookup
+    # Build netlist affinity graph, signal net member lists (for HPWL), & pin-to-net lookup
     pin_nets: dict[str, dict[str, str]] = {}  # designator -> {pin: net}
     adjacency: dict[str, dict[str, int]] = {}  # des_a -> {des_b: weight}
+    signal_net_members: list[list[str]] = []
     all_net_names: list[str] = []
     if netlist_text.strip():
         nl = parse_protel_netlist(netlist_text)
@@ -531,9 +552,11 @@ def place_pcb_from_schematic(
                 if "-" in node:
                     des, pin = node.split("-", 1)
                     pin_nets.setdefault(des, {})[pin] = net.name
-                    members.append(des)
-            # Signal nets carry strong attraction; ignore global power rails for clustering
-            if not is_power and 2 <= len(members) <= 8:
+                    if des not in members:
+                        members.append(des)
+            # Signal nets carry strong attraction & drive HPWL optimization
+            if not is_power and 2 <= len(members) <= 10:
+                signal_net_members.append(members)
                 for a in members:
                     for b in members:
                         if a != b:
@@ -566,7 +589,28 @@ def place_pcb_from_schematic(
             "comment": c.get("value", ""),
             "pins": [p["designator"] for p in c.get("pins", [])],
             "is_connector": _prefix_of(des) in ("J", "P", "CON", "CN", "JP"),
+            "is_ic": _prefix_of(des) in ("U", "IC"),
+            "prefix": _prefix_of(des),
         }
+
+    # Build explicit + inferred satellite->anchor map (crystals & decoupling caps pulled to their anchor IC)
+    satellite_anchor: dict[str, str] = {}
+    for grp in proximity_groups or []:
+        anchor = str(grp.get("anchor", "")).strip()
+        if anchor in comp_meta:
+            for sat in grp.get("satellites", []):
+                s = str(sat).strip()
+                if s in comp_meta and s != anchor:
+                    satellite_anchor[s] = anchor
+    # Auto-infer crystal (Y/X) -> connected IC anchor
+    for des, meta in comp_meta.items():
+        if des in satellite_anchor:
+            continue
+        if meta["prefix"] in ("Y", "X", "XTAL"):
+            nbs = adjacency.get(des, {})
+            ic_nbs = [(nb, w) for nb, w in nbs.items() if nb in comp_meta and comp_meta[nb]["is_ic"]]
+            if ic_nbs:
+                satellite_anchor[des] = max(ic_nbs, key=lambda x: x[1])[0]
 
     # Step 2: Gentle netlist-affinity attraction (3 iterations) so coupled passives pull toward their IC
     for _ in range(3):
@@ -582,8 +626,7 @@ def place_pcb_from_schematic(
             wsum = sum(neighbors.values())
             avg_x = sum(coords[nb][0] * w for nb, w in neighbors.items() if nb in coords) / wsum
             avg_y = sum(coords[nb][1] * w for nb, w in neighbors.items() if nb in coords) / wsum
-            # Blend 70% schematic position + 30% netlist centroid
-            new_coords[des] = [cx * 0.7 + avg_x * 0.3, cy * 0.7 + avg_y * 0.3]
+            new_coords[des] = [cx * 0.65 + avg_x * 0.35, cy * 0.65 + avg_y * 0.35]
         coords = new_coords
 
     # Step 3: Snap connectors to nearest board edge if enabled
@@ -606,30 +649,80 @@ def place_pcb_from_schematic(
             else:
                 coords[des][1] = inner_y0 + inner_h
 
-    # Step 4: Place largest components first (connectors & ICs, then passives) with collision resolution
+    # Step 4: Place connectors & anchor ICs first, then satellites right next to their anchor, then rest
     order = sorted(
         comp_meta.keys(),
         key=lambda d: (
-            0 if comp_meta[d]["is_connector"] else 1,
+            0 if comp_meta[d]["is_connector"] else (1 if comp_meta[d]["is_ic"] else (2 if d in satellite_anchor else 3)),
             -(estimate_footprint_size_mil(comp_meta[d]["footprint"])[0] * estimate_footprint_size_mil(comp_meta[d]["footprint"])[1]),
             d,
         ),
     )
 
     bounds = (inner_x0, inner_y0, inner_x0 + inner_w, inner_y0 + inner_h)
-    placed_boxes: list[tuple[float, float, float, float]] = []
-    pcb_components: list[PcbComponent] = []
+    placed_boxes_map: dict[str, tuple[float, float, float, float]] = {}
+    placed_pos: dict[str, tuple[float, float]] = {}
+    half_sizes: dict[str, tuple[float, float]] = {}
     overlaps_resolved = 0
 
     for des in order:
         meta = comp_meta[des]
         fw, fh = estimate_footprint_size_mil(meta["footprint"])
         hw, hh = (fw + gap) / 2.0, (fh + gap) / 2.0
-        nx, ny, pushed = _find_non_overlapping_spot(coords[des][0], coords[des][1], hw, hh, placed_boxes, bounds, grid)
-        placed_boxes.append((nx - hw, ny - hh, nx + hw, ny + hh))
+        half_sizes[des] = (hw, hh)
+        tx, ty = coords[des]
+        # Pull satellite tightly toward already-placed anchor IC
+        if des in satellite_anchor and satellite_anchor[des] in placed_pos:
+            ax, ay = placed_pos[satellite_anchor[des]]
+            tx, ty = ax, ay
+        nx, ny, pushed = _find_non_overlapping_spot(
+            tx, ty, hw, hh, list(placed_boxes_map.values()), bounds, grid
+        )
+        placed_boxes_map[des] = (nx - hw, ny - hh, nx + hw, ny + hh)
+        placed_pos[des] = (nx, ny)
         if pushed:
             overlaps_resolved += 1
 
+    # Step 5: HPWL (Half-Perimeter Wire Length) local greedy optimization (non-connector shifts & swaps)
+    hpwl_before = _compute_hpwl(placed_pos, signal_net_members)
+    if optimize_hpwl and signal_net_members and len(placed_pos) >= 2:
+        movable = [d for d in order if not comp_meta[d]["is_connector"]]
+        for _pass in range(3):
+            improved = False
+            for des in movable:
+                nbs = adjacency.get(des, {})
+                if not nbs:
+                    continue
+                wsum = sum(nbs.values())
+                target_x = sum(placed_pos[nb][0] * w for nb, w in nbs.items() if nb in placed_pos) / wsum
+                target_y = sum(placed_pos[nb][1] * w for nb, w in nbs.items() if nb in placed_pos) / wsum
+                if des in satellite_anchor and satellite_anchor[des] in placed_pos:
+                    ax, ay = placed_pos[satellite_anchor[des]]
+                    target_x = 0.5 * target_x + 0.5 * ax
+                    target_y = 0.5 * target_y + 0.5 * ay
+                hw, hh = half_sizes[des]
+                others = [b for k, b in placed_boxes_map.items() if k != des]
+                cand_x, cand_y, _ = _find_non_overlapping_spot(target_x, target_y, hw, hh, others, bounds, grid)
+                old_pos = placed_pos[des]
+                if abs(cand_x - old_pos[0]) < 1e-3 and abs(cand_y - old_pos[1]) < 1e-3:
+                    continue
+                cur_hpwl = _compute_hpwl(placed_pos, signal_net_members)
+                placed_pos[des] = (cand_x, cand_y)
+                new_hpwl = _compute_hpwl(placed_pos, signal_net_members)
+                if new_hpwl + 1e-3 < cur_hpwl:
+                    placed_boxes_map[des] = (cand_x - hw, cand_y - hh, cand_x + hw, cand_y + hh)
+                    improved = True
+                else:
+                    placed_pos[des] = old_pos
+            if not improved:
+                break
+    hpwl_after = _compute_hpwl(placed_pos, signal_net_members)
+    hpwl_reduction = round(((hpwl_before - hpwl_after) / hpwl_before * 100.0), 1) if hpwl_before > 0 else 0.0
+
+    pcb_components: list[PcbComponent] = []
+    for des in order:
+        meta = comp_meta[des]
+        nx, ny = placed_pos[des]
         pads = _build_default_pads(meta["footprint"], nx, ny, meta["pins"], pin_nets.get(des, {}))
         pcb_components.append(
             PcbComponent(
@@ -664,6 +757,10 @@ def place_pcb_from_schematic(
         "board_size_mil": {"width": bw, "height": bh, "origin_x": ox, "origin_y": oy},
         "component_count": len(pcb_components),
         "overlaps_resolved": overlaps_resolved,
+        "proximity_bindings": satellite_anchor,
+        "hpwl_before_mil": round(hpwl_before, 1),
+        "hpwl_after_mil": round(hpwl_after, 1),
+        "hpwl_reduction_pct": hpwl_reduction,
         "placements": [
             {"designator": c.designator, "footprint": c.footprint, "x_mil": c.x_mil, "y_mil": c.y_mil}
             for c in pcb_components

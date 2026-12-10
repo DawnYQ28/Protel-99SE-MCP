@@ -44,6 +44,7 @@ from .layout_engine import (
     tidy_sch_ascii,
 )
 from .preview_renderer import render_pcb_svg, render_sch_svg
+from .autorouter import autoroute_pcb_ascii
 
 __all__ = [
     "DdbDocument",
@@ -86,4 +87,5 @@ __all__ = [
     "place_pcb_from_schematic",
     "render_sch_svg",
     "render_pcb_svg",
+    "autoroute_pcb_ascii",
 ]

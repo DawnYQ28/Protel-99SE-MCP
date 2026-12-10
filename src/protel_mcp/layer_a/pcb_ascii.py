@@ -372,16 +372,53 @@ def check_pcb_basic_drc(
     bx, by, bw, bh = bounds.get("x"), bounds.get("y"), bounds.get("width"), bounds.get("height")
     has_bounds = all(v is not None for v in (bx, by, bw, bh))
 
-    # 1. Duplicate designators
+    # 1. Duplicate designators, component bounds & courtyard overlaps
+    from .profiles import estimate_footprint_size_mil
+
     seen_des: set[str] = set()
-    for comp in parsed_pcb.get("components", []):
-        des = comp.get("designator", "")
-        if des:
+    comp_boxes: list[tuple[str, str, tuple[float, float, float, float]]] = []
+    for idx, comp in enumerate(parsed_pcb.get("components", [])):
+        des = comp.get("designator", "") or f"COMP_{idx}"
+        if comp.get("designator"):
             if des in seen_des:
                 violations.append(
                     {"rule": "DUPLICATE_DESIGNATOR", "severity": "error", "message": f"PCB 器件位号重复: {des}"}
                 )
             seen_des.add(des)
+
+        cx, cy = comp.get("x_mil"), comp.get("y_mil")
+        if cx is not None and cy is not None:
+            if has_bounds and not (bx <= cx <= bx + bw and by <= cy <= by + bh):
+                violations.append(
+                    {
+                        "rule": "COMPONENT_OUT_OF_BOARD_BOUNDS",
+                        "severity": "warning",
+                        "designator": des,
+                        "x_mil": cx,
+                        "y_mil": cy,
+                        "message": f"器件 {des} ({cx}, {cy}) 超出板框范围",
+                    }
+                )
+            fp_w, fp_h = estimate_footprint_size_mil(comp.get("footprint", ""))
+            layer = (comp.get("layer") or "TOP").upper()
+            box = (cx - fp_w / 2.0, cy - fp_h / 2.0, cx + fp_w / 2.0, cy + fp_h / 2.0)
+            for other_des, other_layer, other_box in comp_boxes:
+                if other_layer == layer and not (
+                    box[2] <= other_box[0]
+                    or box[0] >= other_box[2]
+                    or box[3] <= other_box[1]
+                    or box[1] >= other_box[3]
+                ):
+                    violations.append(
+                        {
+                            "rule": "COMPONENT_OVERLAP",
+                            "severity": "warning",
+                            "designators": [other_des, des],
+                            "layer": layer,
+                            "message": f"器件 {other_des} 与 {des} ({layer}) 封装区域存在重叠",
+                        }
+                    )
+            comp_boxes.append((des, layer, box))
 
     # 2. Track width & bounds
     for idx, trk in enumerate(parsed_pcb.get("tracks", [])):

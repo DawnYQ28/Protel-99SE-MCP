@@ -78,7 +78,8 @@ python -m venv .venv
 | 规格/整理 | `protel_save_profile` | 保存个人或团队自定义规格配置档 JSON |
 | 规格/整理 | `protel_tidy_schematic` | 整理杂乱的 ASCII `.SCH`（栅格吸附、推挤消重叠、分列重排、文字对齐） |
 | 规格/整理 | `protel_tidy_pcb` | 整理杂乱的 ASCII `.PCB`（拉回飞件、防碰撞推挤、规整丝印、DRC） |
-| 规格/整理 | `protel_place_pcb_from_sch` | 根据原理图拓扑 + 网表亲和度 + 规格档自动预排列 PCB |
+| 规格/整理 | `protel_place_pcb_from_sch` | 根据原理图拓扑 + 网表亲和度 + 就近约束 + HPWL 最小线长优化自动预排列 PCB |
+| 自动布线 | `protel_autoroute_pcb` | 纯 Python 双层 A* 避障自动布线（Prim MST + TOP 横向/BOTTOM 纵向 + 自动过孔 + DRC） |
 | 预览自检 | `protel_render_preview` | 纯 Python 将 `.SCH` / `.PCB` 渲染为高清矢量 SVG 布局预览图 |
 | Layer B | `protel_generate_macro` | 从预置或自定义步骤生成并校验 ClientBasic (`.bas`) 宏 |
 | Layer B | `protel_validate_macro` | 对 `.bas` 宏文件执行静态语法校验 |

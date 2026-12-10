@@ -137,12 +137,17 @@ def test_pcb_ascii_roundtrip_and_drc():
     drc = check_pcb_basic_drc(parsed)
     assert drc["ok"] is True
 
-    # Trigger DRC violations intentionally
+    # Trigger DRC violations intentionally (tracks, vias, out-of-bounds & overlapping components)
     bad_spec = PcbBoardSpec(
         origin_x_mil=1000,
         origin_y_mil=1000,
         width_mil=500,
         height_mil=500,
+        components=[
+            PcbComponent("R1", "AXIAL0.4", "1K", 1200, 1200),
+            PcbComponent("R2", "AXIAL0.4", "1K", 1210, 1205),  # overlaps R1
+            PcbComponent("D1", "RB.2/.4", "LED", 3500, 1200),  # out of bounds
+        ],
         tracks=[PcbTrack(1100, 1100, 2000, 1100, width_mil=3.0, layer="TOP")],
         vias=[PcbVia(1200, 1200, diameter_mil=12, hole_mil=10)],
     )
@@ -152,3 +157,5 @@ def test_pcb_ascii_roundtrip_and_drc():
     assert "MIN_TRACK_WIDTH" in rules
     assert "MIN_ANNULAR_RING" in rules
     assert "OUT_OF_BOARD_BOUNDS" in rules
+    assert "COMPONENT_OUT_OF_BOARD_BOUNDS" in rules
+    assert "COMPONENT_OVERLAP" in rules

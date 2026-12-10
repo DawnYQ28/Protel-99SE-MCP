@@ -40,12 +40,21 @@ class InsCommand:
 
 def _read_ins_text(path: Path) -> str:
     raw = path.read_bytes()
-    for enc in ("gb18030", "gbk", "utf-8", "latin1"):
+    for enc in ("utf-8", "gb18030"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    return raw.decode("latin1", errors="replace")
+    # Localized Protel 99 SE .ins files may mix GBK/GB18030 Chinese descriptions with
+    # legacy single-byte symbols (e.g. 0xA9 copyright sign in header comments).
+    # Decode line-by-line so one stray byte never forces the whole file to latin1.
+    decoded_lines: list[str] = []
+    for raw_line in raw.splitlines(keepends=True):
+        try:
+            decoded_lines.append(raw_line.decode("gb18030"))
+        except UnicodeDecodeError:
+            decoded_lines.append(raw_line.decode("gb18030", errors="replace"))
+    return "".join(decoded_lines)
 
 
 def load_ins_catalog(system_dir: str | Path) -> list[InsCommand]:
