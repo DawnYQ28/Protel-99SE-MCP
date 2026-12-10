@@ -462,6 +462,28 @@ def _build_default_pads(
             for i, p in enumerate(names)
         ]
 
+    # Quad flat package (LQFP / QFN / LGA or >= 24 pins)
+    if any(fp.startswith(k) for k in ("LQFP", "QFP", "QFN", "LGA")) or len(names) >= 24:
+        per_side = max(1, math.ceil(len(names) / 4))
+        pitch = 20.0 if len(names) >= 64 else (25.0 if len(names) >= 32 else 35.0)
+        span = (per_side - 1) * pitch
+        offset = span / 2.0 + 70.0
+        pads: list[PcbPad] = []
+        for idx, p in enumerate(names):
+            side = idx // per_side
+            pos_i = idx % per_side
+            t = -span / 2.0 + pos_i * pitch
+            if side == 0:  # Left edge top->bottom
+                px, py, sx, sy = cx - offset, cy + span / 2.0 - pos_i * pitch, 45.0, 14.0
+            elif side == 1:  # Bottom edge left->right
+                px, py, sx, sy = cx + t, cy - offset, 14.0, 45.0
+            elif side == 2:  # Right edge bottom->top
+                px, py, sx, sy = cx + offset, cy - span / 2.0 + pos_i * pitch, 45.0, 14.0
+            else:  # Top edge right->left
+                px, py, sx, sy = cx + span / 2.0 - pos_i * pitch, cy + offset, 14.0, 45.0
+            pads.append(PcbPad(p, px, py, pin_net_map.get(p, ""), sx, sy, 0.0, "TOP", "RECTANGLE"))
+        return pads
+
     # Dual-in-line (DIP / SOP / SOIC)
     half = math.ceil(len(names) / 2)
     pitch = 50.0 if is_smd else 100.0
