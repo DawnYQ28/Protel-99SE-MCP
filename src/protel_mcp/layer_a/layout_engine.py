@@ -148,6 +148,12 @@ def tidy_sch_ascii(
     margin_x = int(sch_cfg.get("margin_x", 120))
     margin_y = int(sch_cfg.get("margin_y", 120))
 
+    if "\x00" in sch_text or "Schematic Capture Binary File" in sch_text[:120]:
+        raise ValueError(
+            "检测到 Binary .SCH 二进制文件，当前自动整理仅支持 ASCII .SCH；"
+            "请先在 Protel 99 SE 中将原理图另存为 ASCII 格式后再整理，避免丢失图形。"
+        )
+
     raw_lines = [ln for ln in sch_text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
     if not raw_lines:
         raise ValueError("Empty schematic text")
@@ -155,7 +161,9 @@ def tidy_sch_ascii(
     header = raw_lines[0]
     records: list[list[tuple[str, str]]] = [_parse_line_pairs(ln) for ln in raw_lines[1:]]
 
-    # Identify components and their owned child record indices
+    # Identify components and their owned child record indices.
+    # Real Protel 99 SE ASCII .SCH often writes INDEXINSHEET=-1 on all RECORD=1 items
+    # while child records reference the 0-based record index via OWNERINDEX.
     comp_records: dict[int, int] = {}  # owner_key -> record list index
     comp_designators: dict[int, str] = {}
     children_by_owner: dict[int, list[int]] = {}
@@ -163,7 +171,11 @@ def tidy_sch_ascii(
     for idx, pairs in enumerate(records):
         rtype = _get_kv(pairs, "RECORD")
         if rtype == "1":
-            key = int(_get_kv(pairs, "INDEXINSHEET", str(idx)))
+            idx_in_sheet_str = _get_kv(pairs, "INDEXINSHEET")
+            if idx_in_sheet_str and idx_in_sheet_str not in ("-1", "") and int(idx_in_sheet_str) not in comp_records:
+                key = int(idx_in_sheet_str)
+            else:
+                key = idx
             comp_records[key] = idx
             children_by_owner.setdefault(key, [])
         else:
@@ -261,14 +273,24 @@ def tidy_sch_ascii(
                     if _get_kv(pairs, "LOCATION.Y"):
                         pairs = _set_kv(pairs, "LOCATION.Y", int(float(_get_kv(pairs, "LOCATION.Y"))) + dy)
             else:
-                if _get_kv(pairs, "LOCATION.X"):
-                    pairs = _set_kv(pairs, "LOCATION.X", int(float(_get_kv(pairs, "LOCATION.X"))) + dx)
-                if _get_kv(pairs, "LOCATION.Y"):
-                    pairs = _set_kv(pairs, "LOCATION.Y", int(float(_get_kv(pairs, "LOCATION.Y"))) + dy)
-                if _get_kv(pairs, "CORNER.X"):
-                    pairs = _set_kv(pairs, "CORNER.X", int(float(_get_kv(pairs, "CORNER.X"))) + dx)
-                if _get_kv(pairs, "CORNER.Y"):
-                    pairs = _set_kv(pairs, "CORNER.Y", int(float(_get_kv(pairs, "CORNER.Y"))) + dy)
+                # Shift all coordinate keys including LOCATION.X/Y, CORNER.X/Y,
+                # and multi-vertex X1/Y1/X2/Y2... (Polyline/Polygon/Bezier/Line).
+                new_pairs: list[tuple[str, str]] = []
+                for k, v in pairs:
+                    ku = k.upper()
+                    if ku in ("LOCATION.X", "CORNER.X") or re.fullmatch(r"X\d+", ku):
+                        try:
+                            new_pairs.append((k, str(int(float(v)) + dx)))
+                        except ValueError:
+                            new_pairs.append((k, v))
+                    elif ku in ("LOCATION.Y", "CORNER.Y") or re.fullmatch(r"Y\d+", ku):
+                        try:
+                            new_pairs.append((k, str(int(float(v)) + dy)))
+                        except ValueError:
+                            new_pairs.append((k, v))
+                    else:
+                        new_pairs.append((k, v))
+                pairs = new_pairs
             records[c_idx] = pairs
 
     # Snap standalone wires, net labels, power ports to grid
@@ -325,6 +347,12 @@ def tidy_pcb_ascii(pcb_text: str, profile_name: str = "tht_standard") -> dict[st
     margin = float(pcb_cfg.get("edge_margin_mil", 150.0))
     gap = float(pcb_cfg.get("courtyard_gap_mil", 60.0))
 
+    if "\x00" in pcb_text or "PCB 4.0 Binary File" in pcb_text[:120] or "PCB 3.0 Binary File" in pcb_text[:120]:
+        raise ValueError(
+            "检测到 Binary PCB 二进制文件，当前自动整理仅支持 ASCII .PCB；"
+            "请先在 Protel 99 SE 中另存为 PCB 4.0 ASCII (.PCB) 后再整理，避免丢失二进制图形。"
+        )
+
     raw_lines = [ln for ln in pcb_text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if "|RECORD=" in ln]
     if not raw_lines:
         raise ValueError("No |RECORD=...| lines found in PCB ASCII text")
@@ -348,11 +376,14 @@ def tidy_pcb_ascii(pcb_text: str, profile_name: str = "tht_standard") -> dict[st
     comp_deltas: dict[str, tuple[float, float, float, float]] = {}  # comp_id -> (dx, dy, new_x, new_y)
     overlaps_resolved = 0
     moved_count = 0
+    comp_seq = 0
 
     for idx, pairs in enumerate(records):
         if _get_kv(pairs, "RECORD") != "Component":
             continue
-        cid = _get_kv(pairs, "ID", str(idx))
+        # Protel 99 SE ASCII .PCB references components by ID, INDEXFORSAVE, or 0-based component sequence.
+        cid = _get_kv(pairs, "ID") or _get_kv(pairs, "INDEXFORSAVE") or str(comp_seq)
+        comp_seq += 1
         ox = _parse_mil(_get_kv(pairs, "X", "1000mil"))
         oy = _parse_mil(_get_kv(pairs, "Y", "1000mil"))
         fp = _get_kv(pairs, "PATTERN", "")
@@ -371,18 +402,32 @@ def tidy_pcb_ascii(pcb_text: str, profile_name: str = "tht_standard") -> dict[st
             pairs = _set_kv(pairs, "Y", _fmt_mil(ny))
             records[idx] = pairs
 
-    # Shift pads and tidy silkscreen texts belonging to moved components
+    # Shift ALL primitives belonging to moved components (Pad, Track, Arc, Fill, Via, Text)
     for idx, pairs in enumerate(records):
         rtype = _get_kv(pairs, "RECORD")
         cid = _get_kv(pairs, "COMPONENT")
         if cid not in comp_deltas:
             continue
         dx, dy, nx, ny = comp_deltas[cid]
-        if rtype == "Pad":
+        if rtype in ("Pad", "Via"):
             px = _parse_mil(_get_kv(pairs, "X", "0mil")) + dx
             py = _parse_mil(_get_kv(pairs, "Y", "0mil")) + dy
             pairs = _set_kv(pairs, "X", _fmt_mil(px))
             pairs = _set_kv(pairs, "Y", _fmt_mil(py))
+            records[idx] = pairs
+        elif rtype in ("Track", "Fill"):
+            for xk, yk in (("X1", "Y1"), ("X2", "Y2")):
+                if _get_kv(pairs, xk):
+                    pairs = _set_kv(pairs, xk, _fmt_mil(_parse_mil(_get_kv(pairs, xk)) + dx))
+                if _get_kv(pairs, yk):
+                    pairs = _set_kv(pairs, yk, _fmt_mil(_parse_mil(_get_kv(pairs, yk)) + dy))
+            records[idx] = pairs
+        elif rtype == "Arc":
+            for xk, yk in (("LOCATION.X", "LOCATION.Y"), ("X", "Y")):
+                if _get_kv(pairs, xk):
+                    pairs = _set_kv(pairs, xk, _fmt_mil(_parse_mil(_get_kv(pairs, xk)) + dx))
+                if _get_kv(pairs, yk):
+                    pairs = _set_kv(pairs, yk, _fmt_mil(_parse_mil(_get_kv(pairs, yk)) + dy))
             records[idx] = pairs
         elif rtype == "Text":
             if _get_kv(pairs, "DESIGNATOR").upper() == "TRUE":

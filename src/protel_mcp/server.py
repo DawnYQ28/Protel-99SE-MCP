@@ -37,6 +37,8 @@ from .layer_a import (
     inspect_ddb,
     list_profiles,
     load_profile,
+    match_ddb_sch_pcb,
+    match_sch_pcb_files,
     parse_pcb_records,
     parse_protel_netlist,
     parse_sch_ascii,
@@ -523,6 +525,24 @@ def protel_save_profile(profile_json: dict[str, Any]) -> str:
 
 
 @mcp.tool()
+def protel_match_ddb_sch_pcb(
+    ddb_path: str = "",
+    sch_paths: list[str] | None = None,
+    pcb_path: str = "",
+) -> str:
+    """Analyze whether PCB(s) match Schematic(s) inside a .DDB database or across standalone .SCH/.PCB files.
+
+    Supports both ASCII and Binary Protel 99 SE .SCH/.PCB formats.
+    Provide either ddb_path, OR both sch_paths and pcb_path.
+    """
+    if ddb_path:
+        return _dump(match_ddb_sch_pcb(ddb_path))
+    if sch_paths and pcb_path:
+        return _dump(match_sch_pcb_files(sch_paths, pcb_path))
+    raise ValueError("请提供 ddb_path，或同时提供 sch_paths 与 pcb_path。")
+
+
+@mcp.tool()
 def protel_tidy_schematic(
     sch_path: str,
     output_path: str = "",
@@ -532,7 +552,13 @@ def protel_tidy_schematic(
 ) -> str:
     """Tidy a Protel 99 SE ASCII .SCH: snap grid, resolve overlaps, align labels (preserve_relative or regroup_modules)."""
     src = Path(sch_path).resolve()
-    text = src.read_text(encoding="gb18030", errors="replace")
+    raw = src.read_bytes()
+    if b"\x00" in raw[:256] or b"Schematic Capture Binary File" in raw[:120]:
+        raise ValueError(
+            "检测到 Binary .SCH 二进制文件，当前自动整理仅支持 ASCII .SCH；"
+            "请先在 Protel 99 SE 中另存为 ASCII .SCH 后再整理，避免丢失图形。"
+        )
+    text = raw.decode("gb18030", errors="replace")
     res = tidy_sch_ascii(text, profile_name=profile, mode=mode)
     dest = Path(output_path).resolve() if output_path else src.with_name(f"{src.stem}_tidy{src.suffix}")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -562,7 +588,13 @@ def protel_tidy_pcb(
 ) -> str:
     """Tidy an ASCII .PCB: pull out-of-bounds parts inside board, push apart overlaps, snap grid, align silkscreen."""
     src = Path(pcb_path).resolve()
-    text = src.read_text(encoding="ascii", errors="replace")
+    raw = src.read_bytes()
+    if b"PCB 4.0 Binary File" in raw[:64] or b"PCB 3.0 Binary File" in raw[:64] or b"\x00" in raw[:256]:
+        raise ValueError(
+            "检测到 Binary PCB 二进制文件，当前自动整理仅支持 ASCII .PCB；"
+            "请先在 Protel 99 SE 中另存为 PCB 4.0 ASCII (.PCB) 后再整理，避免丢失二进制图形。"
+        )
+    text = raw.decode("ascii", errors="replace")
     res = tidy_pcb_ascii(text, profile_name=profile)
     dest = Path(output_path).resolve() if output_path else src.with_name(f"{src.stem}_tidy{src.suffix}")
     dest.parent.mkdir(parents=True, exist_ok=True)

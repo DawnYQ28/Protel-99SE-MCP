@@ -45,6 +45,13 @@ from .layout_engine import (
 )
 from .preview_renderer import render_pcb_svg, render_sch_svg
 from .autorouter import autoroute_pcb_ascii
+from .correspondence import (
+    compare_sch_pcb_signatures,
+    extract_pcb_signature,
+    extract_sch_signature,
+    match_ddb_sch_pcb,
+    match_sch_pcb_files,
+)
 
 __all__ = [
     "DdbDocument",
@@ -88,4 +95,9 @@ __all__ = [
     "render_sch_svg",
     "render_pcb_svg",
     "autoroute_pcb_ascii",
+    "extract_sch_signature",
+    "extract_pcb_signature",
+    "compare_sch_pcb_signatures",
+    "match_sch_pcb_files",
+    "match_ddb_sch_pcb",
 ]
