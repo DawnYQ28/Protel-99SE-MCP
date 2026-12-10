@@ -57,7 +57,7 @@ from .layer_b import (
     open_in_protel,
     validate_clientbasic_macro,
 )
-from .layer_c import ping_bridge, probe_layer_c_readiness
+from .layer_c import attach_bridge, ping_bridge, probe_layer_c_readiness, send_bridge_command
 
 mcp = _MCPServer("protel99se-mcp")
 
@@ -554,6 +554,27 @@ def protel_bridge_status(install_dir: str = "") -> str:
             "ping": ping_bridge(cfg),
         }
     )
+
+
+@mcp.tool()
+def protel_bridge_attach(launch_if_needed: bool = False, install_dir: str = "") -> str:
+    """Attach the 32-bit ProtelMcpBridge.dll into a running CLIENT99SE.exe (optionally launching Protel first)."""
+    cfg = detect_protel_config(install_dir or None)
+    return _dump(attach_bridge(cfg, launch_if_needed=launch_if_needed))
+
+
+@mcp.tool()
+def protel_bridge_call(
+    action: str,
+    params: dict[str, Any] | None = None,
+    install_dir: str = "",
+) -> str:
+    """Send a live in-process command to Protel 99 SE via Layer C Named Pipe.
+
+    Supported actions: ping, get_state, list_exports, focus_window, capture_window (requires output_path), shutdown.
+    """
+    cfg = detect_protel_config(install_dir or None)
+    return _dump(send_bridge_command(action, params=params, config=cfg).to_dict())
 
 
 def main() -> None:

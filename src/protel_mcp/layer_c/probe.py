@@ -16,6 +16,19 @@ MSVC_X86_CANDIDATES = (
 )
 
 
+def get_native_build_paths() -> dict[str, Path]:
+    native_dir = Path(__file__).resolve().parent / "native"
+    build_dir = native_dir / "build"
+    return {
+        "native_dir": native_dir,
+        "build_dir": build_dir,
+        "dll": build_dir / "ProtelMcpBridge.dll",
+        "loader": build_dir / "ProtelBridgeLoader.exe",
+        "ins": native_dir / "ProtelMcpBridge.ins",
+        "build_script": native_dir / "build_x86.bat",
+    }
+
+
 def read_pe_exports(pe_path: str | Path) -> dict[str, Any]:
     """Read PE32/PE32+ export symbol names without external dependencies."""
     path = Path(pe_path)
@@ -70,14 +83,22 @@ def read_pe_exports(pe_path: str | Path) -> dict[str, Any]:
 
 
 def probe_layer_c_readiness(config: ProtelConfig | None = None) -> dict[str, Any]:
-    """Check whether Layer C 32-bit bridge can be built and whether it is currently deployed."""
+    """Check whether Layer C 32-bit bridge is built, deployed, or ready to attach."""
     cfg = config or detect_protel_config()
     vcvars32 = next((p for p in MSVC_X86_CANDIDATES if Path(p).is_file()), None)
     pe_info = read_pe_exports(cfg.client_exe) if cfg.is_installed else {"exists": False, "exports": []}
+    paths = get_native_build_paths()
 
-    bridge_dll = cfg.system_dir / "ProtelMcpBridge.dll"
-    bridge_ins = cfg.system_dir / "ProtelMcpBridge.ins"
-    deployed = bridge_dll.is_file() and bridge_ins.is_file()
+    built_dll = paths["dll"].is_file()
+    built_loader = paths["loader"].is_file()
+    deployed_in_system = (cfg.system_dir / "ProtelMcpBridge.dll").is_file() and (cfg.system_dir / "ProtelMcpBridge.ins").is_file()
+
+    if deployed_in_system:
+        status = "deployed_in_system"
+    elif built_dll and built_loader:
+        status = "built_ready_to_attach"
+    else:
+        status = "scaffold_ready_not_built"
 
     return {
         "protel_installed": cfg.is_installed,
@@ -87,9 +108,10 @@ def probe_layer_c_readiness(config: ProtelConfig | None = None) -> dict[str, Any
         "sample_client_api_exports": pe_info.get("exports", [])[:12],
         "msvc_x86_available": vcvars32 is not None,
         "vcvars32_path": vcvars32,
-        "bridge_deployed": deployed,
-        "expected_bridge_dll": str(bridge_dll),
-        "expected_bridge_ins": str(bridge_ins),
+        "bridge_built": built_dll and built_loader,
+        "built_dll_path": str(paths["dll"]),
+        "built_loader_path": str(paths["loader"]),
+        "bridge_deployed_in_system": deployed_in_system,
         "pipe_name": cfg.pipe_name,
-        "status": "deployed" if deployed else "scaffold_ready_not_deployed",
+        "status": status,
     }

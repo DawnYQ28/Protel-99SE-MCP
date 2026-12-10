@@ -20,15 +20,14 @@ from protel_mcp.server import (
 
 def test_layer_c_probe_and_graceful_ping():
     info = probe_layer_c_readiness()
-    assert info["status"] in ("deployed", "scaffold_ready_not_deployed")
+    assert info["status"] in ("deployed_in_system", "built_ready_to_attach", "scaffold_ready_not_built")
     if info["protel_installed"]:
         assert info["client_arch"] == "x86"
         assert info["client_api_export_count"] > 20
 
     pong = ping_bridge()
     assert "status" in pong
-    if not info["bridge_deployed"]:
-        assert pong["ok"] is False
+    if not pong["ok"]:
         assert pong["status"] == "bridge_not_running"
 
 

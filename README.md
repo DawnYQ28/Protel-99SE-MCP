@@ -12,10 +12,10 @@
   - 基于本机 `System/*.ins` 校验的参数化 ClientBasic (`.bas`) 宏生成与静态语法检查
   - 内置常用预置流程（全部保存、原理图/PCB BOM、网表状态、自动布线、Gerber 制造输出、清除 DRC 标记）
   - 安全的 `CLIENT99SE.exe` 进程状态检测与文件打开器
-- **Layer C（32 位进程内插件桥 — 渐进演进骨架）**：
-  - `CLIENT99SE.exe` 32 位 PE `ClientApi_*` 导出表与本机 MSVC x86 编译环境自动探测
-  - Named Pipe 客户端（未部署时优雅降级返回状态，不阻塞 A/B 层）
-  - 32 位 C++ 插件桥源码与 `.ins` 注册模板（位于 `src/protel_mcp/layer_c/native/`，默认不修改 Protel 安装目录）
+- **Layer C（32 位进程内插件桥 — 已编译实机打通）**：
+  - 32 位静态链接 `ProtelMcpBridge.dll`（进程内 Named Pipe JSON 服务）+ Unicode 安全 32 位加载器 `ProtelBridgeLoader.exe`，零修改 `D:\Protel` 原文件
+  - 支持在运行中的 `CLIENT99SE.exe` 进程内实时执行：`ping`、`get_state`（读取主窗口与 MDI 子窗口）、`list_exports`（解析进程内 `ClientApi_*` 地址）、`focus_window`、`capture_window`（抓取原厂主窗口 24-bit BMP 截图）、`shutdown`
+  - 同时提供带 `StartUpMode 'Automatic'` 的 `ProtelMcpBridge.ins` 与一键编译脚本 `src/protel_mcp/layer_c/native/build_x86.bat`
 
 ---
 
@@ -83,7 +83,9 @@ python -m venv .venv
 | Layer B | `protel_generate_macro` | 从预置或自定义步骤生成并校验 ClientBasic (`.bas`) 宏 |
 | Layer B | `protel_validate_macro` | 对 `.bas` 宏文件执行静态语法校验 |
 | Layer B | `protel_open_file` | 调用 `CLIENT99SE.exe` 打开指定 `.ddb/.sch/.pcb/.net/.bas` |
-| Layer C | `protel_bridge_status` | 探测 32 位插件桥就绪状态并 Ping Named Pipe |
+| Layer C | `protel_bridge_status` | 探测 32 位插件桥编译/部署状态并 Ping Named Pipe |
+| Layer C | `protel_bridge_attach` | 将 32 位 `ProtelMcpBridge.dll` 附着到运行中的 `CLIENT99SE.exe`（可选自动启动） |
+| Layer C | `protel_bridge_call` | 向进程内桥发送实时命令（`ping` / `get_state` / `list_exports` / `focus_window` / `capture_window` / `shutdown`） |
 
 ---
 
