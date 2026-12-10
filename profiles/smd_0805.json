@@ -1,0 +1,41 @@
+{
+  "name": "smd_0805",
+  "display_name": "手工焊接贴片规范 (SMD 0805 / 易焊型)",
+  "description": "适用于手工电烙铁焊接贴片板；阻容默认 0805，保留充足焊盘与器件间隔。",
+  "schematic": {
+    "sheet_style": "A4",
+    "grid": 10,
+    "component_spacing_x": 140,
+    "component_spacing_y": 100,
+    "group_gap_x": 170,
+    "margin_x": 100,
+    "margin_y": 100,
+    "power_style": 1,
+    "gnd_style": 4
+  },
+  "pcb": {
+    "default_width_mil": 2600.0,
+    "default_height_mil": 1800.0,
+    "origin_x_mil": 1000.0,
+    "origin_y_mil": 1000.0,
+    "edge_margin_mil": 140.0,
+    "placement_grid_mil": 25.0,
+    "courtyard_gap_mil": 55.0,
+    "min_track_width_mil": 8.0,
+    "power_track_width_mil": 20.0,
+    "min_via_hole_mil": 12.0,
+    "min_annular_ring_mil": 5.0,
+    "snap_connectors_to_edge": true
+  },
+  "default_footprints": {
+    "R": "0805",
+    "C": "0805",
+    "CP": "TAN-B",
+    "D": "SMA",
+    "LED": "0805",
+    "Q": "SOT-23",
+    "U": "SOP-8",
+    "J": "HDR1X2",
+    "Y": "HC-49S"
+  }
+}

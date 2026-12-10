@@ -31,6 +31,19 @@ from .sch_ascii import (
     build_sch_ascii,
     parse_sch_ascii,
 )
+from .profiles import (
+    estimate_footprint_size_mil,
+    get_profiles_dir,
+    list_profiles,
+    load_profile,
+    save_profile,
+)
+from .layout_engine import (
+    place_pcb_from_schematic,
+    tidy_pcb_ascii,
+    tidy_sch_ascii,
+)
+from .preview_renderer import render_pcb_svg, render_sch_svg
 
 __all__ = [
     "DdbDocument",
@@ -63,4 +76,14 @@ __all__ = [
     "build_pcb_ascii",
     "parse_pcb_records",
     "check_pcb_basic_drc",
+    "estimate_footprint_size_mil",
+    "get_profiles_dir",
+    "list_profiles",
+    "load_profile",
+    "save_profile",
+    "tidy_sch_ascii",
+    "tidy_pcb_ascii",
+    "place_pcb_from_schematic",
+    "render_sch_svg",
+    "render_pcb_svg",
 ]

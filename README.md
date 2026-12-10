@@ -74,6 +74,12 @@ python -m venv .venv
 | Layer A | `protel_parse_sch_ascii` | 解析 ASCII `.SCH` 原理图中的器件、引脚、导线与网络 |
 | Layer A | `protel_create_pcb_ascii` | 生成 PCB 4.0 ASCII `.PCB` 文件并运行基础 DRC |
 | Layer A | `protel_inspect_pcb` | 解析 ASCII 或 Binary PCB 4.0 文件并运行基础 DRC |
+| 规格/整理 | `protel_list_profiles` | 列出内置与自定义设计规格配置档（直插 / SMD 0603 / SMD 0805） |
+| 规格/整理 | `protel_save_profile` | 保存个人或团队自定义规格配置档 JSON |
+| 规格/整理 | `protel_tidy_schematic` | 整理杂乱的 ASCII `.SCH`（栅格吸附、推挤消重叠、分列重排、文字对齐） |
+| 规格/整理 | `protel_tidy_pcb` | 整理杂乱的 ASCII `.PCB`（拉回飞件、防碰撞推挤、规整丝印、DRC） |
+| 规格/整理 | `protel_place_pcb_from_sch` | 根据原理图拓扑 + 网表亲和度 + 规格档自动预排列 PCB |
+| 预览自检 | `protel_render_preview` | 纯 Python 将 `.SCH` / `.PCB` 渲染为高清矢量 SVG 布局预览图 |
 | Layer B | `protel_generate_macro` | 从预置或自定义步骤生成并校验 ClientBasic (`.bas`) 宏 |
 | Layer B | `protel_validate_macro` | 对 `.bas` 宏文件执行静态语法校验 |
 | Layer B | `protel_open_file` | 调用 `CLIENT99SE.exe` 打开指定 `.ddb/.sch/.pcb/.net/.bas` |

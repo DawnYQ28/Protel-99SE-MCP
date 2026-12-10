@@ -1,0 +1,41 @@
+{
+  "name": "smd_0603",
+  "display_name": "工业贴片规范 (SMD 0603 / 紧凑型)",
+  "description": "适用于常规双层贴片 PCB；阻容默认 0603，IC 默认 SOP/SOIC，较高布板密度。",
+  "schematic": {
+    "sheet_style": "A4",
+    "grid": 10,
+    "component_spacing_x": 130,
+    "component_spacing_y": 100,
+    "group_gap_x": 160,
+    "margin_x": 100,
+    "margin_y": 100,
+    "power_style": 1,
+    "gnd_style": 4
+  },
+  "pcb": {
+    "default_width_mil": 2400.0,
+    "default_height_mil": 1600.0,
+    "origin_x_mil": 1000.0,
+    "origin_y_mil": 1000.0,
+    "edge_margin_mil": 120.0,
+    "placement_grid_mil": 25.0,
+    "courtyard_gap_mil": 40.0,
+    "min_track_width_mil": 6.0,
+    "power_track_width_mil": 20.0,
+    "min_via_hole_mil": 12.0,
+    "min_annular_ring_mil": 5.0,
+    "snap_connectors_to_edge": true
+  },
+  "default_footprints": {
+    "R": "0603",
+    "C": "0603",
+    "CP": "TAN-B",
+    "D": "SOD-123",
+    "LED": "0603",
+    "Q": "SOT-23",
+    "U": "SOP-8",
+    "J": "HDR1X2",
+    "Y": "SMD3225"
+  }
+}

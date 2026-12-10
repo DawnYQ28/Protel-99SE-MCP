@@ -34,10 +34,18 @@ from .layer_a import (
     extract_ddb_documents,
     format_protel_netlist,
     inspect_ddb,
+    list_profiles,
+    load_profile,
     parse_pcb_records,
     parse_protel_netlist,
     parse_sch_ascii,
+    place_pcb_from_schematic,
+    render_pcb_svg,
+    render_sch_svg,
+    save_profile,
     search_ins_commands,
+    tidy_pcb_ascii,
+    tidy_sch_ascii,
     validate_netlist,
 )
 from .layer_b import (
@@ -347,6 +355,138 @@ def protel_inspect_pcb(pcb_path: str, run_basic_drc: bool = True) -> str:
     if run_basic_drc:
         result["drc"] = check_pcb_basic_drc(parsed)
     return _dump(result)
+
+
+# ---------------------------------------------------------------------------
+# Layer A+: Design Profiles, Auto-Tidy, Schematic-Guided Placement & Preview
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def protel_list_profiles() -> str:
+    """List available Protel 99 SE design specification profiles (THT, SMD 0603, SMD 0805, custom)."""
+    profiles = list_profiles()
+    return _dump({"count": len(profiles), "profiles": profiles})
+
+
+@mcp.tool()
+def protel_save_profile(profile_json: dict[str, Any]) -> str:
+    """Save a custom design specification profile JSON (name, schematic, pcb, default_footprints)."""
+    saved_path = save_profile(profile_json)
+    return _dump({"ok": True, "name": profile_json.get("name"), "path": saved_path})
+
+
+@mcp.tool()
+def protel_tidy_schematic(
+    sch_path: str,
+    output_path: str = "",
+    profile: str = "tht_standard",
+    mode: str = "preserve_relative",
+    preview_svg_path: str = "",
+) -> str:
+    """Tidy a Protel 99 SE ASCII .SCH: snap grid, resolve overlaps, align labels (preserve_relative or regroup_modules)."""
+    src = Path(sch_path).resolve()
+    text = src.read_text(encoding="gb18030", errors="replace")
+    res = tidy_sch_ascii(text, profile_name=profile, mode=mode)
+    dest = Path(output_path).resolve() if output_path else src.with_name(f"{src.stem}_tidy{src.suffix}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(res["text"], encoding="gb18030", errors="replace", newline="\r\n")
+
+    resp: dict[str, Any] = {
+        "source_path": str(src),
+        "output_path": str(dest),
+        "mode": res["mode"],
+        "profile": res["profile"],
+        "grid": res["grid"],
+        "component_count": res["component_count"],
+        "components_adjusted": res["components_adjusted"],
+        "overlaps_resolved": res["overlaps_resolved"],
+    }
+    if preview_svg_path:
+        resp["preview"] = render_sch_svg(res["text"], preview_svg_path)
+    return _dump(resp)
+
+
+@mcp.tool()
+def protel_tidy_pcb(
+    pcb_path: str,
+    output_path: str = "",
+    profile: str = "tht_standard",
+    preview_svg_path: str = "",
+) -> str:
+    """Tidy an ASCII .PCB: pull out-of-bounds parts inside board, push apart overlaps, snap grid, align silkscreen."""
+    src = Path(pcb_path).resolve()
+    text = src.read_text(encoding="ascii", errors="replace")
+    res = tidy_pcb_ascii(text, profile_name=profile)
+    dest = Path(output_path).resolve() if output_path else src.with_name(f"{src.stem}_tidy{src.suffix}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(res["text"], encoding="ascii", errors="replace", newline="\r\n")
+
+    resp: dict[str, Any] = {
+        "source_path": str(src),
+        "output_path": str(dest),
+        "profile": res["profile"],
+        "component_count": res["component_count"],
+        "components_moved": res["components_moved"],
+        "overlaps_resolved": res["overlaps_resolved"],
+        "drc": res["drc"],
+    }
+    if preview_svg_path:
+        resp["preview"] = render_pcb_svg(res["text"], preview_svg_path)
+    return _dump(resp)
+
+
+@mcp.tool()
+def protel_place_pcb_from_sch(
+    sch_path: str,
+    output_pcb_path: str,
+    netlist_path: str = "",
+    profile: str = "tht_standard",
+    board_width_mil: float = 0.0,
+    board_height_mil: float = 0.0,
+    preview_svg_path: str = "",
+) -> str:
+    """Generate a pre-placed ASCII .PCB guided by schematic topology, netlist affinity, and design profile."""
+    sch_text = Path(sch_path).read_text(encoding="gb18030", errors="replace")
+    net_text = Path(netlist_path).read_text(encoding="gb18030", errors="replace") if netlist_path else ""
+    dest = Path(output_pcb_path).resolve()
+    res = place_pcb_from_schematic(
+        sch_text=sch_text,
+        netlist_text=net_text,
+        profile_name=profile,
+        board_width_mil=board_width_mil if board_width_mil > 0 else None,
+        board_height_mil=board_height_mil if board_height_mil > 0 else None,
+        filename=dest.name,
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(res["text"], encoding="ascii", errors="replace", newline="\r\n")
+
+    resp: dict[str, Any] = {
+        "output_path": str(dest),
+        "profile": res["profile"],
+        "board_size_mil": res["board_size_mil"],
+        "component_count": res["component_count"],
+        "overlaps_resolved": res["overlaps_resolved"],
+        "placements": res["placements"],
+        "drc": res["drc"],
+    }
+    if preview_svg_path:
+        resp["preview"] = render_pcb_svg(res["text"], preview_svg_path)
+    return _dump(resp)
+
+
+@mcp.tool()
+def protel_render_preview(input_path: str, output_svg_path: str) -> str:
+    """Render a Protel 99 SE .SCH (ASCII) or .PCB (ASCII/Binary 4.0) file into an SVG layout preview."""
+    src = Path(input_path).resolve()
+    suffix = src.suffix.lower()
+    if suffix == ".sch":
+        res = render_sch_svg(src.read_text(encoding="gb18030", errors="replace"), output_svg_path)
+    elif suffix == ".pcb":
+        res = render_pcb_svg(src.read_bytes(), output_svg_path)
+    else:
+        raise ValueError(f"Unsupported preview file extension: {suffix} (expected .sch or .pcb)")
+    return _dump(res)
 
 
 # ---------------------------------------------------------------------------

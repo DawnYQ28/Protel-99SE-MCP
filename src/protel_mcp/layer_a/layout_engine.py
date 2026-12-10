@@ -1,0 +1,673 @@
+"""Schematic/PCB Auto-Tidy and Schematic-Guided PCB Placement Engine for Protel 99 SE."""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+from .netlist import parse_protel_netlist
+from .pcb_ascii import (
+    PcbBoardSpec,
+    PcbComponent,
+    PcbPad,
+    build_pcb_ascii,
+    check_pcb_basic_drc,
+    parse_pcb_records,
+)
+from .profiles import estimate_footprint_size_mil, load_profile
+from .sch_ascii import parse_sch_ascii
+
+_POWER_NET_RE = re.compile(r"^(GND|AGND|DGND|PGND|VSS|VCC|VDD|VEE|VBAT|VBUS|\+?3V3|\+?5V|\+?12V|\+?24V|3\.3V)$", re.I)
+
+
+def _snap(val: float, grid: float) -> float:
+    if grid <= 0:
+        return val
+    return round(val / grid) * grid
+
+
+def _snap_int(val: float, grid: int) -> int:
+    if grid <= 0:
+        return int(round(val))
+    return int(round(val / grid) * grid)
+
+
+def _prefix_of(designator: str) -> str:
+    m = re.match(r"^([A-Za-z]+)", (designator or "").strip())
+    return m.group(1).upper() if m else "X"
+
+
+def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+    return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
+
+
+def _find_non_overlapping_spot(
+    target_x: float,
+    target_y: float,
+    half_w: float,
+    half_h: float,
+    placed_boxes: list[tuple[float, float, float, float]],
+    bounds: tuple[float, float, float, float] | None,
+    grid: float,
+) -> tuple[float, float, bool]:
+    """Find the closest grid-aligned position to (target_x, target_y) without overlapping placed_boxes."""
+    step = max(grid, 10.0)
+    cx0 = _snap(target_x, step)
+    cy0 = _snap(target_y, step)
+
+    def clamp(x: float, y: float) -> tuple[float, float]:
+        if bounds is None:
+            return x, y
+        min_x, min_y, max_x, max_y = bounds
+        x = max(min_x + half_w, min(max_x - half_w, x))
+        y = max(min_y + half_h, min(max_y - half_h, y))
+        return _snap(x, step), _snap(y, step)
+
+    cx0, cy0 = clamp(cx0, cy0)
+    cand0 = (cx0 - half_w, cy0 - half_h, cx0 + half_w, cy0 + half_h)
+    if not any(_boxes_overlap(cand0, b) for b in placed_boxes):
+        return cx0, cy0, False
+
+    # Expanding ring search around target
+    for ring in range(1, 60):
+        for dx_i in range(-ring, ring + 1):
+            for dy_i in range(-ring, ring + 1):
+                if abs(dx_i) != ring and abs(dy_i) != ring:
+                    continue
+                tx, ty = clamp(cx0 + dx_i * step, cy0 + dy_i * step)
+                box = (tx - half_w, ty - half_h, tx + half_w, ty + half_h)
+                if not any(_boxes_overlap(box, b) for b in placed_boxes):
+                    return tx, ty, True
+
+    return cx0, cy0, True
+
+
+# ===========================================================================
+# 1. Schematic Auto-Tidy (ASCII .SCH)
+# ===========================================================================
+
+
+def _parse_line_pairs(line: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for tok in line.strip().split("|"):
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            pairs.append((k.strip(), v.strip()))
+    return pairs
+
+
+def _format_line_pairs(pairs: list[tuple[str, str]]) -> str:
+    return "|" + "|".join(f"{k}={v}" for k, v in pairs)
+
+
+def _get_kv(pairs: list[tuple[str, str]], key: str, default: str = "") -> str:
+    ku = key.upper()
+    for k, v in pairs:
+        if k.upper() == ku:
+            return v
+    return default
+
+
+def _set_kv(pairs: list[tuple[str, str]], key: str, value: Any) -> list[tuple[str, str]]:
+    ku = key.upper()
+    found = False
+    out: list[tuple[str, str]] = []
+    for k, v in pairs:
+        if k.upper() == ku:
+            out.append((k, str(value)))
+            found = True
+        else:
+            out.append((k, v))
+    if not found:
+        out.append((key, str(value)))
+    return out
+
+
+def tidy_sch_ascii(
+    sch_text: str,
+    profile_name: str = "tht_standard",
+    mode: str = "preserve_relative",
+) -> dict[str, Any]:
+    """Tidy a Protel 99 SE ASCII .SCH file: snap to grid, resolve component overlaps, align labels.
+
+    Args:
+        sch_text: Raw Protel 99 SE ASCII .SCH text.
+        profile_name: Design profile name or JSON path.
+        mode:
+            - "preserve_relative": Keep rough relative positions, snap to grid, push apart overlaps,
+              and normalize Designator/Comment positions.
+            - "regroup_modules": Re-arrange scattered components into clean functional columns
+              (Connectors/Power -> ICs/Crystals -> Resistors/Diodes -> Capacitors).
+    """
+    profile = load_profile(profile_name)
+    sch_cfg = profile.get("schematic", {})
+    grid = int(sch_cfg.get("grid", 10))
+    spacing_x = int(sch_cfg.get("component_spacing_x", 140))
+    spacing_y = int(sch_cfg.get("component_spacing_y", 110))
+    margin_x = int(sch_cfg.get("margin_x", 120))
+    margin_y = int(sch_cfg.get("margin_y", 120))
+
+    raw_lines = [ln for ln in sch_text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
+    if not raw_lines:
+        raise ValueError("Empty schematic text")
+
+    header = raw_lines[0]
+    records: list[list[tuple[str, str]]] = [_parse_line_pairs(ln) for ln in raw_lines[1:]]
+
+    # Identify components and their owned child record indices
+    comp_records: dict[int, int] = {}  # owner_key -> record list index
+    comp_designators: dict[int, str] = {}
+    children_by_owner: dict[int, list[int]] = {}
+
+    for idx, pairs in enumerate(records):
+        rtype = _get_kv(pairs, "RECORD")
+        if rtype == "1":
+            key = int(_get_kv(pairs, "INDEXINSHEET", str(idx)))
+            comp_records[key] = idx
+            children_by_owner.setdefault(key, [])
+        else:
+            owner_str = _get_kv(pairs, "OWNERINDEX")
+            if owner_str:
+                owner = int(owner_str)
+                children_by_owner.setdefault(owner, []).append(idx)
+                if rtype == "34":
+                    comp_designators[owner] = _get_kv(pairs, "TEXT")
+
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    half_w, half_h = spacing_x / 2.0 - 5.0, spacing_y / 2.0 - 5.0
+    deltas: dict[int, tuple[int, int]] = {}
+    overlaps_resolved = 0
+    grid_snapped = 0
+
+    if mode == "regroup_modules":
+        # Group into 4 clean functional columns: Connectors -> ICs/Crystals -> R/D/Q -> Capacitors
+        buckets: dict[int, list[int]] = {0: [], 1: [], 2: [], 3: []}
+        for owner in sorted(comp_records.keys(), key=lambda k: comp_designators.get(k, f"Z{k}")):
+            p = _prefix_of(comp_designators.get(owner, ""))
+            if p in ("J", "P", "CON", "CN", "JP"):
+                buckets[0].append(owner)
+            elif p in ("U", "IC", "Y", "X", "XTAL", "T", "K"):
+                buckets[1].append(owner)
+            elif p in ("C", "CP", "CE"):
+                buckets[3].append(owner)
+            else:
+                buckets[2].append(owner)
+
+        col_x = margin_x
+        for col_idx in (0, 1, 2, 3):
+            owners = buckets[col_idx]
+            if not owners:
+                continue
+            for row_idx, owner in enumerate(owners):
+                rec_idx = comp_records[owner]
+                ox = int(float(_get_kv(records[rec_idx], "LOCATION.X", "0")))
+                oy = int(float(_get_kv(records[rec_idx], "LOCATION.Y", "0")))
+                nx = _snap_int(col_x, grid)
+                ny = _snap_int(margin_y + row_idx * spacing_y, grid)
+                deltas[owner] = (nx - ox, ny - oy)
+                placed_boxes.append((nx - half_w, ny - half_h, nx + half_w, ny + half_h))
+                if nx != ox or ny != oy:
+                    grid_snapped += 1
+            col_x += spacing_x + 40
+    else:
+        # preserve_relative: snap to grid and push apart colliding boxes
+        for owner in sorted(comp_records.keys()):
+            rec_idx = comp_records[owner]
+            ox = int(float(_get_kv(records[rec_idx], "LOCATION.X", "0")))
+            oy = int(float(_get_kv(records[rec_idx], "LOCATION.Y", "0")))
+            nx_f, ny_f, pushed = _find_non_overlapping_spot(
+                max(margin_x, ox),
+                max(margin_y, oy),
+                half_w,
+                half_h,
+                placed_boxes,
+                bounds=(margin_x - half_w, margin_y - half_h, 2400.0, 1600.0),
+                grid=float(grid),
+            )
+            nx, ny = _snap_int(nx_f, grid), _snap_int(ny_f, grid)
+            placed_boxes.append((nx - half_w, ny - half_h, nx + half_w, ny + half_h))
+            deltas[owner] = (nx - ox, ny - oy)
+            if pushed:
+                overlaps_resolved += 1
+            if nx != ox or ny != oy:
+                grid_snapped += 1
+
+    # Apply deltas to component + all owned child primitives, and tidy Designator/Comment positions
+    for owner, (dx, dy) in deltas.items():
+        rec_idx = comp_records[owner]
+        comp_x = int(float(_get_kv(records[rec_idx], "LOCATION.X", "0"))) + dx
+        comp_y = int(float(_get_kv(records[rec_idx], "LOCATION.Y", "0"))) + dy
+        records[rec_idx] = _set_kv(records[rec_idx], "LOCATION.X", comp_x)
+        records[rec_idx] = _set_kv(records[rec_idx], "LOCATION.Y", comp_y)
+
+        for c_idx in children_by_owner.get(owner, []):
+            pairs = records[c_idx]
+            rtype = _get_kv(pairs, "RECORD")
+            if rtype == "34":  # Designator -> tidy cleanly above component
+                pairs = _set_kv(pairs, "LOCATION.X", comp_x - 20)
+                pairs = _set_kv(pairs, "LOCATION.Y", comp_y + 20)
+            elif rtype == "41":  # Comment / Footprint -> tidy cleanly below component
+                pname = _get_kv(pairs, "NAME").lower()
+                if pname == "comment":
+                    pairs = _set_kv(pairs, "LOCATION.X", comp_x - 20)
+                    pairs = _set_kv(pairs, "LOCATION.Y", comp_y - 30)
+                elif pname == "footprint":
+                    pairs = _set_kv(pairs, "LOCATION.X", comp_x - 20)
+                    pairs = _set_kv(pairs, "LOCATION.Y", comp_y - 42)
+                else:
+                    if _get_kv(pairs, "LOCATION.X"):
+                        pairs = _set_kv(pairs, "LOCATION.X", int(float(_get_kv(pairs, "LOCATION.X"))) + dx)
+                    if _get_kv(pairs, "LOCATION.Y"):
+                        pairs = _set_kv(pairs, "LOCATION.Y", int(float(_get_kv(pairs, "LOCATION.Y"))) + dy)
+            else:
+                if _get_kv(pairs, "LOCATION.X"):
+                    pairs = _set_kv(pairs, "LOCATION.X", int(float(_get_kv(pairs, "LOCATION.X"))) + dx)
+                if _get_kv(pairs, "LOCATION.Y"):
+                    pairs = _set_kv(pairs, "LOCATION.Y", int(float(_get_kv(pairs, "LOCATION.Y"))) + dy)
+                if _get_kv(pairs, "CORNER.X"):
+                    pairs = _set_kv(pairs, "CORNER.X", int(float(_get_kv(pairs, "CORNER.X"))) + dx)
+                if _get_kv(pairs, "CORNER.Y"):
+                    pairs = _set_kv(pairs, "CORNER.Y", int(float(_get_kv(pairs, "CORNER.Y"))) + dy)
+            records[c_idx] = pairs
+
+    # Snap standalone wires, net labels, power ports to grid
+    for idx, pairs in enumerate(records):
+        rtype = _get_kv(pairs, "RECORD")
+        if rtype == "27":  # Wire
+            for k in ("X1", "Y1", "X2", "Y2"):
+                v = _get_kv(pairs, k)
+                if v:
+                    pairs = _set_kv(pairs, k, _snap_int(float(v), grid))
+            records[idx] = pairs
+        elif rtype in ("25", "17"):  # NetLabel, PowerPort
+            for k in ("LOCATION.X", "LOCATION.Y"):
+                v = _get_kv(pairs, k)
+                if v:
+                    pairs = _set_kv(pairs, k, _snap_int(float(v), grid))
+            records[idx] = pairs
+
+    out_text = "\n".join([header] + [_format_line_pairs(r) for r in records]) + "\n"
+    return {
+        "mode": mode,
+        "profile": profile.get("name", profile_name),
+        "grid": grid,
+        "component_count": len(comp_records),
+        "components_adjusted": grid_snapped,
+        "overlaps_resolved": overlaps_resolved,
+        "text": out_text,
+    }
+
+
+# ===========================================================================
+# 2. PCB Auto-Tidy (ASCII .PCB)
+# ===========================================================================
+
+
+def _parse_mil(val: str) -> float:
+    s = (val or "0").strip().lower()
+    if s.endswith("mil"):
+        return float(s[:-3])
+    if s.endswith("mm"):
+        return float(s[:-2]) * 39.37007874
+    return float(s)
+
+
+def _fmt_mil(val: float) -> str:
+    return f"{val:.2f}mil"
+
+
+def tidy_pcb_ascii(pcb_text: str, profile_name: str = "tht_standard") -> dict[str, Any]:
+    """Tidy an ASCII .PCB file: pull out-of-bounds parts inside, push apart overlaps, snap grid, align silkscreen."""
+    profile = load_profile(profile_name)
+    pcb_cfg = profile.get("pcb", {})
+    grid = float(pcb_cfg.get("placement_grid_mil", 50.0))
+    margin = float(pcb_cfg.get("edge_margin_mil", 150.0))
+    gap = float(pcb_cfg.get("courtyard_gap_mil", 60.0))
+
+    raw_lines = [ln for ln in pcb_text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if "|RECORD=" in ln]
+    if not raw_lines:
+        raise ValueError("No |RECORD=...| lines found in PCB ASCII text")
+
+    records = [_parse_line_pairs(ln) for ln in raw_lines]
+    board_x, board_y, board_w, board_h = 1000.0, 1000.0, 2400.0, 1600.0
+    for pairs in records:
+        if _get_kv(pairs, "RECORD") == "Board":
+            if _get_kv(pairs, "SHEETX"):
+                board_x = _parse_mil(_get_kv(pairs, "SHEETX"))
+            if _get_kv(pairs, "SHEETY"):
+                board_y = _parse_mil(_get_kv(pairs, "SHEETY"))
+            if _get_kv(pairs, "SHEETWIDTH"):
+                board_w = _parse_mil(_get_kv(pairs, "SHEETWIDTH"))
+            if _get_kv(pairs, "SHEETHEIGHT"):
+                board_h = _parse_mil(_get_kv(pairs, "SHEETHEIGHT"))
+            break
+
+    bounds = (board_x + margin, board_y + margin, board_x + board_w - margin, board_y + board_h - margin)
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    comp_deltas: dict[str, tuple[float, float, float, float]] = {}  # comp_id -> (dx, dy, new_x, new_y)
+    overlaps_resolved = 0
+    moved_count = 0
+
+    for idx, pairs in enumerate(records):
+        if _get_kv(pairs, "RECORD") != "Component":
+            continue
+        cid = _get_kv(pairs, "ID", str(idx))
+        ox = _parse_mil(_get_kv(pairs, "X", "1000mil"))
+        oy = _parse_mil(_get_kv(pairs, "Y", "1000mil"))
+        fp = _get_kv(pairs, "PATTERN", "")
+        fw, fh = estimate_footprint_size_mil(fp)
+        hw, hh = (fw + gap) / 2.0, (fh + gap) / 2.0
+
+        nx, ny, pushed = _find_non_overlapping_spot(ox, oy, hw, hh, placed_boxes, bounds, grid)
+        placed_boxes.append((nx - hw, ny - hh, nx + hw, ny + hh))
+        dx, dy = nx - ox, ny - oy
+        comp_deltas[cid] = (dx, dy, nx, ny)
+        if pushed:
+            overlaps_resolved += 1
+        if abs(dx) > 1e-3 or abs(dy) > 1e-3:
+            moved_count += 1
+            pairs = _set_kv(pairs, "X", _fmt_mil(nx))
+            pairs = _set_kv(pairs, "Y", _fmt_mil(ny))
+            records[idx] = pairs
+
+    # Shift pads and tidy silkscreen texts belonging to moved components
+    for idx, pairs in enumerate(records):
+        rtype = _get_kv(pairs, "RECORD")
+        cid = _get_kv(pairs, "COMPONENT")
+        if cid not in comp_deltas:
+            continue
+        dx, dy, nx, ny = comp_deltas[cid]
+        if rtype == "Pad":
+            px = _parse_mil(_get_kv(pairs, "X", "0mil")) + dx
+            py = _parse_mil(_get_kv(pairs, "Y", "0mil")) + dy
+            pairs = _set_kv(pairs, "X", _fmt_mil(px))
+            pairs = _set_kv(pairs, "Y", _fmt_mil(py))
+            records[idx] = pairs
+        elif rtype == "Text":
+            if _get_kv(pairs, "DESIGNATOR").upper() == "TRUE":
+                pairs = _set_kv(pairs, "X", _fmt_mil(nx))
+                pairs = _set_kv(pairs, "Y", _fmt_mil(ny + 80.0))
+            elif _get_kv(pairs, "COMMENT").upper() == "TRUE":
+                pairs = _set_kv(pairs, "X", _fmt_mil(nx))
+                pairs = _set_kv(pairs, "Y", _fmt_mil(ny - 80.0))
+            else:
+                tx = _parse_mil(_get_kv(pairs, "X", "0mil")) + dx
+                ty = _parse_mil(_get_kv(pairs, "Y", "0mil")) + dy
+                pairs = _set_kv(pairs, "X", _fmt_mil(tx))
+                pairs = _set_kv(pairs, "Y", _fmt_mil(ty))
+            records[idx] = pairs
+
+    out_text = "\n".join(_format_line_pairs(r) for r in records) + "\n"
+    drc = check_pcb_basic_drc(
+        parse_pcb_records(out_text),
+        min_track_width_mil=float(pcb_cfg.get("min_track_width_mil", 6.0)),
+        min_via_hole_mil=float(pcb_cfg.get("min_via_hole_mil", 10.0)),
+        min_annular_ring_mil=float(pcb_cfg.get("min_annular_ring_mil", 4.0)),
+    )
+    return {
+        "profile": profile.get("name", profile_name),
+        "component_count": len(comp_deltas),
+        "components_moved": moved_count,
+        "overlaps_resolved": overlaps_resolved,
+        "drc": drc,
+        "text": out_text,
+    }
+
+
+# ===========================================================================
+# 3. Schematic-Guided PCB Placement (SCH + optional NET -> pre-placed PCB)
+# ===========================================================================
+
+
+def _build_default_pads(
+    footprint: str,
+    cx: float,
+    cy: float,
+    pin_names: list[str],
+    pin_net_map: dict[str, str],
+) -> list[PcbPad]:
+    """Generate clean standard pads for a footprint centered at (cx, cy)."""
+    fp = (footprint or "").upper()
+    names = pin_names if pin_names else ["1", "2"]
+    is_smd = any(fp.startswith(k) for k in ("0402", "0603", "0805", "1206", "SOP", "SOIC", "SOT", "SOD", "SMA", "TAN", "SMD", "LQFP"))
+    layer = "TOP" if is_smd else "MULTILAYER"
+    hole = 0.0 if is_smd else 32.0
+
+    # Two-pin axial / radial / SMD chip
+    if len(names) == 2:
+        pitch = 400.0 if "AXIAL0.4" in fp or "DIODE0.4" in fp else (200.0 if "RAD" in fp or "RB." in fp or "HDR" in fp else (80.0 if is_smd else 300.0))
+        sz = (40.0, 45.0) if is_smd else (60.0, 60.0)
+        return [
+            PcbPad(names[0], cx - pitch / 2.0, cy, pin_net_map.get(names[0], ""), sz[0], sz[1], hole, layer, "RECTANGLE"),
+            PcbPad(names[1], cx + pitch / 2.0, cy, pin_net_map.get(names[1], ""), sz[0], sz[1], hole, layer, "ROUND"),
+        ]
+
+    # Header / single row connector
+    if fp.startswith("HDR1X") or len(names) == 3:
+        pitch = 100.0 if not is_smd else 50.0
+        start_x = cx - ((len(names) - 1) * pitch) / 2.0
+        return [
+            PcbPad(
+                p,
+                start_x + i * pitch,
+                cy,
+                pin_net_map.get(p, ""),
+                55.0 if not is_smd else 35.0,
+                55.0 if not is_smd else 45.0,
+                hole,
+                layer,
+                "RECTANGLE" if i == 0 else "ROUND",
+            )
+            for i, p in enumerate(names)
+        ]
+
+    # Dual-in-line (DIP / SOP / SOIC)
+    half = math.ceil(len(names) / 2)
+    pitch = 50.0 if is_smd else 100.0
+    row_span = 220.0 if is_smd else 300.0
+    start_x = cx - ((half - 1) * pitch) / 2.0
+    pads: list[PcbPad] = []
+    for idx, p in enumerate(names):
+        if idx < half:
+            px, py = start_x + idx * pitch, cy - row_span / 2.0
+        else:
+            # Counter-clockwise IC pin numbering
+            px, py = start_x + (len(names) - 1 - idx) * pitch, cy + row_span / 2.0
+        pads.append(
+            PcbPad(
+                p,
+                px,
+                py,
+                pin_net_map.get(p, ""),
+                30.0 if is_smd else 58.0,
+                60.0 if is_smd else 58.0,
+                hole,
+                layer,
+                "RECTANGLE" if idx == 0 else "ROUND",
+            )
+        )
+    return pads
+
+
+def place_pcb_from_schematic(
+    sch_text: str,
+    netlist_text: str = "",
+    profile_name: str = "tht_standard",
+    board_width_mil: float | None = None,
+    board_height_mil: float | None = None,
+    filename: str = "preplaced.PCB",
+) -> dict[str, Any]:
+    """Generate a pre-placed Protel 99 SE ASCII .PCB guided by schematic topology and netlist affinity."""
+    profile = load_profile(profile_name)
+    pcb_cfg = profile.get("pcb", {})
+    default_fps = profile.get("default_footprints", {})
+
+    ox = float(pcb_cfg.get("origin_x_mil", 1000.0))
+    oy = float(pcb_cfg.get("origin_y_mil", 1000.0))
+    bw = float(board_width_mil or pcb_cfg.get("default_width_mil", 3000.0))
+    bh = float(board_height_mil or pcb_cfg.get("default_height_mil", 2000.0))
+    margin = float(pcb_cfg.get("edge_margin_mil", 150.0))
+    grid = float(pcb_cfg.get("placement_grid_mil", 50.0))
+    gap = float(pcb_cfg.get("courtyard_gap_mil", 60.0))
+    snap_conn = bool(pcb_cfg.get("snap_connectors_to_edge", True))
+
+    parsed_sch = parse_sch_ascii(sch_text)
+    sch_comps = parsed_sch.get("components", [])
+    if not sch_comps:
+        raise ValueError("Schematic contains no components to place")
+
+    # Build netlist affinity graph & pin-to-net lookup
+    pin_nets: dict[str, dict[str, str]] = {}  # designator -> {pin: net}
+    adjacency: dict[str, dict[str, int]] = {}  # des_a -> {des_b: weight}
+    all_net_names: list[str] = []
+    if netlist_text.strip():
+        nl = parse_protel_netlist(netlist_text)
+        for net in nl.nets:
+            all_net_names.append(net.name)
+            is_power = bool(_POWER_NET_RE.match(net.name.strip()))
+            members: list[str] = []
+            for node in net.nodes:
+                if "-" in node:
+                    des, pin = node.split("-", 1)
+                    pin_nets.setdefault(des, {})[pin] = net.name
+                    members.append(des)
+            # Signal nets carry strong attraction; ignore global power rails for clustering
+            if not is_power and 2 <= len(members) <= 8:
+                for a in members:
+                    for b in members:
+                        if a != b:
+                            adjacency.setdefault(a, {})[b] = adjacency.get(a, {}).get(b, 0) + 1
+
+    # Step 1: Normalize schematic coordinates into PCB usable interior
+    xs = [c["x"] for c in sch_comps]
+    ys = [c["y"] for c in sch_comps]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span_x = max(1.0, float(max_x - min_x))
+    span_y = max(1.0, float(max_y - min_y))
+
+    inner_x0, inner_y0 = ox + margin, oy + margin
+    inner_w, inner_h = max(400.0, bw - 2 * margin), max(400.0, bh - 2 * margin)
+
+    coords: dict[str, list[float]] = {}
+    comp_meta: dict[str, dict[str, Any]] = {}
+    for c in sch_comps:
+        des = c["designator"] or f"U{c['index']}"
+        ux = 0.5 if max_x == min_x else (c["x"] - min_x) / span_x
+        uy = 0.5 if max_y == min_y else (c["y"] - min_y) / span_y
+        tx = inner_x0 + ux * inner_w
+        ty = inner_y0 + uy * inner_h
+        fp = c.get("footprint") or default_fps.get(_prefix_of(des), "AXIAL0.4")
+        coords[des] = [tx, ty]
+        comp_meta[des] = {
+            "designator": des,
+            "footprint": fp,
+            "comment": c.get("value", ""),
+            "pins": [p["designator"] for p in c.get("pins", [])],
+            "is_connector": _prefix_of(des) in ("J", "P", "CON", "CN", "JP"),
+        }
+
+    # Step 2: Gentle netlist-affinity attraction (3 iterations) so coupled passives pull toward their IC
+    for _ in range(3):
+        new_coords: dict[str, list[float]] = {}
+        for des, (cx, cy) in coords.items():
+            if comp_meta[des]["is_connector"]:
+                new_coords[des] = [cx, cy]
+                continue
+            neighbors = adjacency.get(des, {})
+            if not neighbors:
+                new_coords[des] = [cx, cy]
+                continue
+            wsum = sum(neighbors.values())
+            avg_x = sum(coords[nb][0] * w for nb, w in neighbors.items() if nb in coords) / wsum
+            avg_y = sum(coords[nb][1] * w for nb, w in neighbors.items() if nb in coords) / wsum
+            # Blend 70% schematic position + 30% netlist centroid
+            new_coords[des] = [cx * 0.7 + avg_x * 0.3, cy * 0.7 + avg_y * 0.3]
+        coords = new_coords
+
+    # Step 3: Snap connectors to nearest board edge if enabled
+    if snap_conn:
+        for des, meta in comp_meta.items():
+            if not meta["is_connector"]:
+                continue
+            cx, cy = coords[des]
+            d_left = abs(cx - inner_x0)
+            d_right = abs((inner_x0 + inner_w) - cx)
+            d_bottom = abs(cy - inner_y0)
+            d_top = abs((inner_y0 + inner_h) - cy)
+            m = min(d_left, d_right, d_bottom, d_top)
+            if m == d_left:
+                coords[des][0] = inner_x0
+            elif m == d_right:
+                coords[des][0] = inner_x0 + inner_w
+            elif m == d_bottom:
+                coords[des][1] = inner_y0
+            else:
+                coords[des][1] = inner_y0 + inner_h
+
+    # Step 4: Place largest components first (connectors & ICs, then passives) with collision resolution
+    order = sorted(
+        comp_meta.keys(),
+        key=lambda d: (
+            0 if comp_meta[d]["is_connector"] else 1,
+            -(estimate_footprint_size_mil(comp_meta[d]["footprint"])[0] * estimate_footprint_size_mil(comp_meta[d]["footprint"])[1]),
+            d,
+        ),
+    )
+
+    bounds = (inner_x0, inner_y0, inner_x0 + inner_w, inner_y0 + inner_h)
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    pcb_components: list[PcbComponent] = []
+    overlaps_resolved = 0
+
+    for des in order:
+        meta = comp_meta[des]
+        fw, fh = estimate_footprint_size_mil(meta["footprint"])
+        hw, hh = (fw + gap) / 2.0, (fh + gap) / 2.0
+        nx, ny, pushed = _find_non_overlapping_spot(coords[des][0], coords[des][1], hw, hh, placed_boxes, bounds, grid)
+        placed_boxes.append((nx - hw, ny - hh, nx + hw, ny + hh))
+        if pushed:
+            overlaps_resolved += 1
+
+        pads = _build_default_pads(meta["footprint"], nx, ny, meta["pins"], pin_nets.get(des, {}))
+        pcb_components.append(
+            PcbComponent(
+                designator=des,
+                footprint=meta["footprint"],
+                comment=meta["comment"],
+                x_mil=nx,
+                y_mil=ny,
+                layer="TOP",
+                pads=pads,
+            )
+        )
+
+    spec = PcbBoardSpec(
+        filename=filename,
+        origin_x_mil=ox,
+        origin_y_mil=oy,
+        width_mil=bw,
+        height_mil=bh,
+        nets=all_net_names,
+        components=pcb_components,
+    )
+    pcb_text = build_pcb_ascii(spec)
+    drc = check_pcb_basic_drc(
+        parse_pcb_records(pcb_text),
+        min_track_width_mil=float(pcb_cfg.get("min_track_width_mil", 6.0)),
+        min_via_hole_mil=float(pcb_cfg.get("min_via_hole_mil", 10.0)),
+        min_annular_ring_mil=float(pcb_cfg.get("min_annular_ring_mil", 4.0)),
+    )
+    return {
+        "profile": profile.get("name", profile_name),
+        "board_size_mil": {"width": bw, "height": bh, "origin_x": ox, "origin_y": oy},
+        "component_count": len(pcb_components),
+        "overlaps_resolved": overlaps_resolved,
+        "placements": [
+            {"designator": c.designator, "footprint": c.footprint, "x_mil": c.x_mil, "y_mil": c.y_mil}
+            for c in pcb_components
+        ],
+        "drc": drc,
+        "text": pcb_text,
+    }
