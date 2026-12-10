@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "protel99se-mcp"
+version = "0.1.0"
+description = "MCP server for Protel 99 SE with Layer A (headless DDB/SCH/PCB/Netlist engine), Layer B (ClientBasic macro orchestrator), and Layer C (32-bit in-process bridge scaffold)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "mcp>=1.0.0",
+    "pydantic>=2.0.0",
+    "access-parser>=0.0.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+protel-mcp = "protel_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

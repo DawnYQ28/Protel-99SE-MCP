@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Native C/C++ build outputs
+*.obj
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# Temporary EDA outputs & backups
+*.tmp
+*.bak
+*_out/
+examples/output/
+.DS_Store
+Thumbs.db
